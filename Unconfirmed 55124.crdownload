@@ -1,0 +1,239 @@
+"""
+=====================================================================
+Course-End Project: Building a RAG Pipeline Using PDF Chunking
+                    and Retrieval
+=====================================================================
+This script builds a complete Retrieval-Augmented Generation (RAG)
+pipeline that:
+    1. Loads and chunks PDF documents
+    2. Generates embeddings using (Azure) OpenAI
+    3. Stores embeddings in a FAISS vectorstore
+    4. Retrieves the most relevant chunks for a user query
+    5. Optionally generates a final answer using GPT (RAG)
+
+Tools used: Python, LangChain, FAISS, (Azure) OpenAI API
+=====================================================================
+"""
+
+import os
+import glob
+from dotenv import load_dotenv
+# ---- LangChain imports ----
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.vectorstores import FAISS
+
+# Azure OpenAI (recommended by the project brief).
+# If you prefer standard OpenAI, swap these for:
+#   from langchain_openai import OpenAIEmbeddings, ChatOpenAI
+from langchain_openai import AzureOpenAIEmbeddings, AzureChatOpenAI
+from langchain.chains import RetrievalQA
+
+# Load environment variables from .env file
+load_dotenv()
+
+# =====================================================================
+# CONFIGURATION
+# =====================================================================
+PDF_FOLDER         = "pdfs"          # Folder containing input PDFs
+CHUNK_SIZE         = 1000            # Characters per chunk
+CHUNK_OVERLAP      = 200             # Overlap between chunks
+VECTORSTORE_PATH   = "faiss_index"   # Where to save the FAISS index
+TOP_K              = 3               # Number of chunks to retrieve
+
+
+# =====================================================================
+# STEP 1: LOAD PDF DOCUMENTS
+# =====================================================================
+def load_pdfs(folder_path: str):
+    """Load all PDF files from the given folder using PyPDFLoader."""
+    pdf_files = glob.glob(os.path.join(folder_path, "*.pdf"))
+
+    if not pdf_files:
+        raise FileNotFoundError(
+            f"No PDF files found in '{folder_path}'. "
+            f"Place 2-3 PDFs inside the folder and try again."
+        )
+
+    print(f"Found {len(pdf_files)} PDF file(s):")
+    documents = []
+    for pdf_file in pdf_files:
+        print(f"   - {os.path.basename(pdf_file)}")
+        loader = PyPDFLoader(pdf_file)
+        documents.extend(loader.load())
+
+    print(f"\nTotal pages loaded across all PDFs: {len(documents)}")
+    return documents
+
+
+# =====================================================================
+# STEP 2: CHUNK THE DOCUMENTS
+# =====================================================================
+def chunk_documents(documents, chunk_size=CHUNK_SIZE,
+                    chunk_overlap=CHUNK_OVERLAP):
+    """Split documents into smaller chunks using
+    RecursiveCharacterTextSplitter."""
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        separators=["\n\n", "\n", ". ", " ", ""],
+    )
+    chunks = splitter.split_documents(documents)
+
+    # ---- Chunking Metrics ----
+    total_chunks = len(chunks)
+    avg_chunk_size = sum(len(c.page_content) for c in chunks) / total_chunks
+
+    print("\n========== Chunking Metrics ==========")
+    print(f"Total chunks created : {total_chunks}")
+    print(f"Average chunk size   : {avg_chunk_size:.2f} characters")
+    print(f"Chunk size setting   : {chunk_size}")
+    print(f"Chunk overlap setting: {chunk_overlap}")
+    print("======================================\n")
+
+    return chunks, total_chunks, avg_chunk_size
+
+
+# =====================================================================
+# STEP 3: GENERATE EMBEDDINGS AND BUILD FAISS VECTORSTORE
+# =====================================================================
+def create_vectorstore(chunks):
+    """Generate embeddings for each chunk and store them in FAISS."""
+    embeddings = AzureOpenAIEmbeddings(
+        azure_deployment=os.getenv("AZURE_EMBEDDING_DEPLOYMENT",
+                                   "text-embedding-ada-002"),
+        openai_api_version=os.getenv("AZURE_API_VERSION",
+                                     "2024-02-15-preview"),
+    )
+
+    print("Generating embeddings and building FAISS vectorstore...")
+    vectorstore = FAISS.from_documents(chunks, embeddings)
+
+    # Save locally so we don't have to recompute embeddings
+    vectorstore.save_local(VECTORSTORE_PATH)
+    print(f"FAISS vectorstore saved at: '{VECTORSTORE_PATH}'\n")
+    return vectorstore
+
+
+def load_vectorstore():
+    """Load a previously-saved FAISS vectorstore."""
+    embeddings = AzureOpenAIEmbeddings(
+        azure_deployment=os.getenv("AZURE_EMBEDDING_DEPLOYMENT",
+                                   "text-embedding-ada-002"),
+        openai_api_version=os.getenv("AZURE_API_VERSION",
+                                     "2024-02-15-preview"),
+    )
+    return FAISS.load_local(
+        VECTORSTORE_PATH,
+        embeddings,
+        allow_dangerous_deserialization=True,
+    )
+
+
+# =====================================================================
+# STEP 4: RUN A SEMANTIC SEARCH (retrieval only)
+# =====================================================================
+def run_similarity_search(vectorstore, query: str, k: int = TOP_K):
+    """Return the top-k chunks most similar to the user query."""
+    print(f"\n========== Similarity Search ==========")
+    print(f"Query: {query}\n")
+
+    results = vectorstore.similarity_search_with_score(query, k=k)
+
+    for i, (doc, score) in enumerate(results, start=1):
+        source = os.path.basename(doc.metadata.get("source", "N/A"))
+        page = doc.metadata.get("page", "N/A")
+        print(f"--- Result #{i} (similarity score: {score:.4f}) ---")
+        print(f"Source : {source} | Page: {page}")
+        print(f"Content preview:\n{doc.page_content[:400]}...")
+        print()
+
+    return results
+
+
+# =====================================================================
+# STEP 5: FULL RAG (retrieval + GPT answer)
+# =====================================================================
+def run_rag_query(vectorstore, query: str):
+    """Retrieve top chunks AND ask GPT to compose an answer."""
+    llm = AzureChatOpenAI(
+        azure_deployment=os.getenv("AZURE_CHAT_DEPLOYMENT", "gpt-4o-mini"),
+        openai_api_version=os.getenv("AZURE_API_VERSION",
+                                     "2024-02-15-preview"),
+        temperature=0,
+    )
+
+    qa_chain = RetrievalQA.from_chain_type(
+        llm=llm,
+        chain_type="stuff",
+        retriever=vectorstore.as_retriever(search_kwargs={"k": TOP_K}),
+        return_source_documents=True,
+    )
+
+    print(f"\n========== RAG Answer (GPT) ==========")
+    print(f"Query: {query}\n")
+    response = qa_chain.invoke({"query": query})
+
+    print("Answer:")
+    print(response["result"])
+
+    print("\n--- Source chunks used ---")
+    for i, doc in enumerate(response["source_documents"], start=1):
+        src = os.path.basename(doc.metadata.get("source", "N/A"))
+        page = doc.metadata.get("page", "N/A")
+        print(f"  [{i}] {src} (page {page})")
+
+    return response
+
+
+# =====================================================================
+# MAIN PIPELINE
+# =====================================================================
+def main():
+    print("=" * 60)
+    print(" RAG PIPELINE - PDF Chunking, Embedding & Retrieval")
+    print("=" * 60 + "\n")
+
+    # 1. Load PDFs
+    documents = load_pdfs(PDF_FOLDER)
+
+    # 2. Chunk documents
+    chunks, total_chunks, avg_chunk_size = chunk_documents(documents)
+
+    # 3. Build vectorstore (skip rebuild if already exists)
+    if os.path.exists(VECTORSTORE_PATH):
+        print(f"Found existing vectorstore at '{VECTORSTORE_PATH}'. "
+              f"Loading instead of rebuilding...\n")
+        vectorstore = load_vectorstore()
+    else:
+        vectorstore = create_vectorstore(chunks)
+
+    # 4. Run a sample similarity search
+    sample_query = "What is the main objective described in the document?"
+    run_similarity_search(vectorstore, sample_query, k=TOP_K)
+
+    # 5. Run a full RAG query (retrieval + GPT answer)
+    try:
+        run_rag_query(vectorstore, sample_query)
+    except Exception as e:
+        print(f"\n[Note] RAG-with-GPT step skipped: {e}")
+        print("       Similarity search above still works without GPT.")
+
+    # 6. Interactive prompt
+    print("\n" + "=" * 60)
+    print(" Interactive mode -- type 'exit' to quit")
+    print("=" * 60)
+    while True:
+        user_q = input("\nYour question: ").strip()
+        if user_q.lower() in {"exit", "quit", ""}:
+            print("Goodbye!")
+            break
+        try:
+            run_rag_query(vectorstore, user_q)
+        except Exception:
+            # Fall back to plain retrieval if GPT is unavailable
+            run_similarity_search(vectorstore, user_q, k=TOP_K)
+
+
+if __name__ == "__main__":
+    main()
